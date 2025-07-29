@@ -45,4 +45,24 @@ struct StackWalkEvent
 
 The StackWalk size (`sz`) is the number of call-stack frames in the back-trace. From the total size of the event record (`UserDataLength`), a total of 16 bytes is subtracted (8 bytes from `eventTimeStamp`, plus 4 bytes each for `stackProcess` and `stackThread`). The remaining data length is divided by 8, since each call-stack frame is 8 bytes (in a 64-bit system).
 
-The client then prepares a `QueueType::CallstackSample` message with the timestamp, thread-id, and the entire back-trace (note that the number of call-stack frames is pre-pended in the `trace` payload).
+The client then prepares a `QueueType::CallstackSample` message with the timestamp, thread-id, and a _pointer_ to the back-trace. Note that `trace` is a **copy** of the back-trace, **pre-pended** with the number of call-stack frames in it, and stored in the **heap** via `tracy_malloc()`.
+
+This message is not sent immediately to the server, but is instead deferred to further processing by the client at a later time:  
+https://github.com/wolfpld/tracy/blob/9d3c02686fbe125833914eb333503af0a223b0fb/public/client/TracyProfiler.cpp#L2529-L2540
+```cpp
+                    case QueueType::CallstackSample:
+                    case QueueType::CallstackSampleContextSwitch:
+                    {
+                        ptr = MemRead<uint64_t>( &item->callstackSampleFat.ptr );
+                        SendCallstackPayload64( ptr );
+                        tracy_free_fast( (void*)ptr );
+                        int64_t t = MemRead<int64_t>( &item->callstackSampleFat.time );
+                        int64_t dt = t - refCtx;
+                        refCtx = t;
+                        MemWrite( &item->callstackSampleFat.time, dt );
+                        break;
+                    }
+```
+> This client-side processing prior to sending the message to the server can be a bit confusing at first. This is because messages processed in this `switch` statement will be appended to a network buffer, which, when full, is sent to the server. The [`AppendData()` call _after_ the switch statement](https://github.com/wolfpld/tracy/blob/9d3c02686fbe125833914eb333503af0a223b0fb/public/client/TracyProfiler.cpp#L2723) writes a copy of the processed message to the network buffer. Even more confusing is the call to `SendCallstackPayload64()` during processing: it won't send any data, and will instead appends a chunk of data to the network buffer _immediately after_ the pre-defined payload of the current message. That's what `NeedDataSize()` and `AppendDataUnsafe()` do, if you peek inside `SendCallstackPayload64()`.
+
+So, what ultimately is sent to the server is a slightly modified `QueueType::CallstackSample` message (with delta-time instead of absolute time), immediately followed by a `QueueType::CallstackPayload` message, which corresponds to the **entire** back-trace. Later, the server will send requests back to the client asking for information (symbols) related to the call-stack frames in the back-trace. In such messages, the server simply refers to a given back-trace by using the _client pointer_ that was allocated by the client when the StackWalk event was generated. Once the client responds to one such server query, the client can finally release the heap memory it allocated for it.
